@@ -30,6 +30,9 @@ public class InvestigationScheduler {
         this.agentService = agentService;
     }
 
+    // Runs once at startup: no investigation is running yet in this process,
+    // so every IN_PROGRESS event was interrupted by a previous shutdown.
+    // Assumes a single application instance per database.
     @EventListener(ApplicationReadyEvent.class)
     public void recoverInterruptedInvestigations() {
         List<AnomalyEventEntity> stuck = eventRepository
