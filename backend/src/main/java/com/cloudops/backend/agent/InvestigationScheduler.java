@@ -8,6 +8,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 
 import java.util.List;
 
@@ -28,10 +30,27 @@ public class InvestigationScheduler {
         this.agentService = agentService;
     }
 
+    @EventListener(ApplicationReadyEvent.class)
+    public void recoverInterruptedInvestigations() {
+        List<AnomalyEventEntity> stuck = eventRepository
+                .findByInvestigationStatusOrderByDetectedAtAsc(InvestigationStatus.IN_PROGRESS);
+
+        for (AnomalyEventEntity event : stuck) {
+            event.setInvestigationStatus(InvestigationStatus.PENDING);
+            eventRepository.save(event);
+        }
+
+        if (!stuck.isEmpty()) {
+            log.warn("Recovered {} investigation(s) interrupted by a previous shutdown",
+                    stuck.size());
+        }
+    }
+
     @Scheduled(
             initialDelay = 10000,
             fixedDelayString = "${cloudops.investigation.interval-ms:30000}"
     )
+
     public void investigatePending() {
         List<AnomalyEventEntity> pending = eventRepository
                 .findByInvestigationStatusOrderByDetectedAtAsc(InvestigationStatus.PENDING);
