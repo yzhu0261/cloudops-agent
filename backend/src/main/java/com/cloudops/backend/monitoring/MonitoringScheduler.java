@@ -1,5 +1,6 @@
 package com.cloudops.backend.monitoring;
 
+import com.cloudops.backend.common.ErrorDescriber;
 import com.cloudops.backend.detection.DetectionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,7 +50,7 @@ public class MonitoringScheduler {
                 detectionService.evaluate(functionName, latest);
             } catch (Exception e) {
                 log.error("{}: monitoring cycle failed, will retry next cycle - {}",
-                        functionName, e.getMessage());
+                        functionName, ErrorDescriber.describe(e));
             }
         }
     }
