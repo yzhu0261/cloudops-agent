@@ -125,4 +125,11 @@ public class AnomalyEventEntity {
         this.investigationReport = null;
         this.investigationFinishedAt = Instant.now();
     }
+
+    public void markInconclusive(String report, String reason) {
+        this.investigationStatus = InvestigationStatus.INCONCLUSIVE;
+        this.investigationReport = report;
+        this.investigationError = reason;
+        this.investigationFinishedAt = Instant.now();
+    }
 }

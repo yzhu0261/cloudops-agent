@@ -4,5 +4,6 @@ public enum InvestigationStatus {
     PENDING,
     IN_PROGRESS,
     COMPLETED,
+    INCONCLUSIVE,
     FAILED
 }

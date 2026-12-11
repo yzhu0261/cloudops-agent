@@ -7,6 +7,9 @@ import com.cloudops.backend.entity.AnomalyEventEntity;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
 
+import com.cloudops.backend.agent.tool.ToolCallTracker;
+import java.util.Map;
+
 @Service
 public class CloudOpsAgentService {
 
@@ -42,7 +45,7 @@ public class CloudOpsAgentService {
                 .content();
     }
 
-    public String investigateEvent(AnomalyEventEntity event) {
+    public InvestigationResult investigateEvent(AnomalyEventEntity event) {
         String prompt = String.format("""
                 An anomaly was detected automatically.
                 Function: %s
@@ -68,6 +71,14 @@ public class CloudOpsAgentService {
                 event.getReason(),
                 event.getWindowStart());
 
-        return investigate(prompt);
+        ToolCallTracker tracker = new ToolCallTracker();
+
+        String report = chatClient.prompt()
+                .user(prompt)
+                .toolContext(Map.of(ToolCallTracker.CONTEXT_KEY, tracker))
+                .call()
+                .content();
+
+        return new InvestigationResult(report, tracker);
     }
 }

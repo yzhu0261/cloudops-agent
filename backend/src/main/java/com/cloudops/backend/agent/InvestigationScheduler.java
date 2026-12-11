@@ -70,10 +70,19 @@ public class InvestigationScheduler {
                 event.getId(), event.getFunctionName(), event.getWindowStart());
 
         try {
-            String report = agentService.investigateEvent(event);
-            event.markCompleted(report);
-            eventRepository.save(event);
-            log.info("Investigation completed for event {}:\n{}", event.getId(), report);
+            InvestigationResult result = agentService.investigateEvent(event);
+
+            if (result.hasEvidence()) {
+                event.markCompleted(result.report());
+                eventRepository.save(event);
+                log.info("Investigation completed for event {} ({}):\n{}",
+                        event.getId(), result.tracker().summary(), result.report());
+            } else {
+                String reason = "No tool call returned data. " + result.tracker().summary();
+                event.markInconclusive(result.report(), reason);
+                eventRepository.save(event);
+                log.warn("Investigation inconclusive for event {}: {}", event.getId(), reason);
+            }
         } catch (Exception e) {
             event.markFailed(e.toString());
             eventRepository.save(event);
