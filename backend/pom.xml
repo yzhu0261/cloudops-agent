@@ -83,6 +83,13 @@
 			<version>${aws.sdk.version}</version>
 		</dependency>
 
+		<!-- AWS SDK: CloudWatch Logs -->
+		<dependency>
+			<groupId>software.amazon.awssdk</groupId>
+			<artifactId>cloudwatchlogs</artifactId>
+			<version>${aws.sdk.version}</version>
+		</dependency>
+
 		<!-- AWS SDK: IAM Login Session Support -->
 		<dependency>
 			<groupId>software.amazon.awssdk</groupId>

@@ -10,6 +10,7 @@ import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.cloudwatch.CloudWatchClient;
+import software.amazon.awssdk.services.cloudwatchlogs.CloudWatchLogsClient;
 
 @Configuration
 public class CloudWatchConfig {
@@ -47,6 +48,18 @@ public class CloudWatchConfig {
     ) {
         log.info("CloudWatch client region: {}", region);
         return CloudWatchClient.builder()
+                .region(Region.of(region))
+                .credentialsProvider(credentialsProvider)
+                .build();
+    }
+
+    @Bean
+    public CloudWatchLogsClient cloudWatchLogsClient(
+            AwsCredentialsProvider credentialsProvider,
+            @Value("${cloudops.aws.region:ap-southeast-2}") String region
+    ) {
+        log.info("CloudWatch Logs client region: {}", region);
+        return CloudWatchLogsClient.builder()
                 .region(Region.of(region))
                 .credentialsProvider(credentialsProvider)
                 .build();
