@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.function.Consumer;
 
 @Service
 public class MetricCollectionService {
@@ -57,7 +58,8 @@ public class MetricCollectionService {
             String functionName,
             MetricWindow latest,
             int lookbackWindows,
-            int maxWindows
+            int maxWindows,
+            Consumer<MetricWindow> onCollected
     ) {
         Instant earliest = latest.start()
                 .minusSeconds((long) (lookbackWindows - 1) * MetricWindow.PERIOD_SECONDS);
@@ -73,6 +75,7 @@ public class MetricCollectionService {
 
         for (MetricWindow window : missing) {
             collect(functionName, window);
+            onCollected.accept(window);
         }
     }
 }

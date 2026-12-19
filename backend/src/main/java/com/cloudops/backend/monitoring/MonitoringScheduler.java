@@ -46,7 +46,8 @@ public class MonitoringScheduler {
         for (String functionName : properties.functions()) {
             try {
                 collectionService.collectMissing(
-                        functionName, latest, LOOKBACK_WINDOWS, MAX_WINDOWS_PER_CYCLE);
+                        functionName, latest, LOOKBACK_WINDOWS, MAX_WINDOWS_PER_CYCLE,
+                        window -> detectionService.evaluate(functionName, window));
                 detectionService.evaluate(functionName, latest);
             } catch (Exception e) {
                 log.error("{}: monitoring cycle failed, will retry next cycle - {}",
