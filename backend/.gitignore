@@ -53,3 +53,5 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/app.log
+
+app.log.*
