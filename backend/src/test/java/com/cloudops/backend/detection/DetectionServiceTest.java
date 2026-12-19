@@ -11,6 +11,7 @@ import com.cloudops.backend.repository.LambdaMetricSampleRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -90,12 +91,29 @@ class DetectionServiceTest {
     }
 
     @Test
-    void notEnoughHistorySavesNothing() {
-        givenSamples(3, 5);
+    void notEnoughHistoryAndLowErrorRateSavesNothing() {
+        givenSamples(3, 2);   // 10 invocations, 2 errors: 20%, below the cold-start rule
 
         service.evaluate(FN, window);
 
         verify(anomalyRepo, never()).save(any(AnomalyEventEntity.class));
+    }
+
+    @Test
+    void notEnoughHistoryButHalfFailingIsSavedAsRuleBasedWarning() {
+        givenSamples(3, 5);   // 10 invocations, 5 errors: 50%, meets the cold-start rule
+
+        service.evaluate(FN, window);
+
+        ArgumentCaptor<AnomalyEventEntity> captor =
+                ArgumentCaptor.forClass(AnomalyEventEntity.class);
+        verify(anomalyRepo, times(1)).save(captor.capture());
+
+        AnomalyEventEntity saved = captor.getValue();
+        assertEquals(CURRENT_START, saved.getWindowStart());
+        assertEquals(0.5, saved.getObservedValue(), 1e-9);
+        assertEquals(Severity.WARNING, saved.getSeverity());
+        assertTrue(saved.getReason().startsWith("Rule-based"));
     }
 
     @Test

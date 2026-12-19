@@ -30,6 +30,7 @@ public class DetectionService {
     private final LambdaMetricSampleRepository repository;
     private final AnomalyEventRepository anomalyRepository;
     private final ZScoreDetector errorRateDetector = new ZScoreDetector(10, 3.0, 0.01);
+    private final ColdStartRule coldStartRule = new ColdStartRule(2, 0.5);
     private final Map<String, Instant> lastEvaluated = new ConcurrentHashMap<>();
 
 
@@ -51,6 +52,7 @@ public class DetectionService {
 
         boolean currentFound = false;
         Double currentRate = null;
+        Double currentInvocations = null;
         List<Double> history = new ArrayList<>();
 
         for (LambdaMetricSampleEntity sample : samples) {
@@ -59,6 +61,7 @@ public class DetectionService {
             if (sample.getWindowStart().equals(window.start())) {
                 currentFound = true;
                 currentRate = rate;
+                currentInvocations = sample.getInvocations();
             } else if (sample.getWindowStart().isBefore(window.start()) && rate != null) {
                 history.add(rate);
             }
@@ -76,6 +79,9 @@ public class DetectionService {
         }
 
         DetectionResult result = errorRateDetector.detect(history, currentRate);
+        if (result.status() == DetectionStatus.INSUFFICIENT_HISTORY) {
+            result = coldStartRule.detect(currentInvocations, currentRate, result.reason());
+        }
 
         if (result.status() == DetectionStatus.ANOMALY) {
             log.warn("{}: error-rate ANOMALY in window {} ({})",
