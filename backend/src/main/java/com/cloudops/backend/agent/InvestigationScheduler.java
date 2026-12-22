@@ -1,15 +1,17 @@
 package com.cloudops.backend.agent;
 
+import com.cloudops.backend.common.ErrorDescriber;
 import com.cloudops.backend.entity.AnomalyEventEntity;
 import com.cloudops.backend.enums.InvestigationStatus;
+import com.cloudops.backend.remediation.RemediationPlanner;
 import com.cloudops.backend.repository.AnomalyEventRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.stereotype.Component;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
 
 import java.util.List;
 
@@ -21,13 +23,16 @@ public class InvestigationScheduler {
 
     private final AnomalyEventRepository eventRepository;
     private final CloudOpsAgentService agentService;
+    private final RemediationPlanner remediationPlanner;
 
     public InvestigationScheduler(
             AnomalyEventRepository eventRepository,
-            CloudOpsAgentService agentService
+            CloudOpsAgentService agentService,
+            RemediationPlanner remediationPlanner
     ) {
         this.eventRepository = eventRepository;
         this.agentService = agentService;
+        this.remediationPlanner = remediationPlanner;
     }
 
     // Runs once at startup: no investigation is running yet in this process,
@@ -53,7 +58,6 @@ public class InvestigationScheduler {
             initialDelay = 10000,
             fixedDelayString = "${cloudops.investigation.interval-ms:30000}"
     )
-
     public void investigatePending() {
         List<AnomalyEventEntity> pending = eventRepository
                 .findByInvestigationStatusOrderByDetectedAtAsc(InvestigationStatus.PENDING);
@@ -69,8 +73,9 @@ public class InvestigationScheduler {
         log.info("Investigation started for event {} ({} {})",
                 event.getId(), event.getFunctionName(), event.getWindowStart());
 
+        InvestigationResult result;
         try {
-            InvestigationResult result = agentService.investigateEvent(event);
+            result = agentService.investigateEvent(event);
 
             if (result.hasEvidence()) {
                 event.markCompleted(result.report());
@@ -82,11 +87,22 @@ public class InvestigationScheduler {
                 event.markInconclusive(result.report(), reason);
                 eventRepository.save(event);
                 log.warn("Investigation inconclusive for event {}: {}", event.getId(), reason);
+                return;
             }
         } catch (Exception e) {
             event.markFailed(e.toString());
             eventRepository.save(event);
             log.error("Investigation failed for event {}: {}", event.getId(), e.getMessage());
+            return;
+        }
+
+        // Only completed investigations are considered for remediation.
+        // A planning failure is logged but never changes the investigation result.
+        try {
+            remediationPlanner.plan(event, result.evidence());
+        } catch (Exception e) {
+            log.error("Remediation planning failed for event {}: {}",
+                    event.getId(), ErrorDescriber.describe(e));
         }
     }
 }

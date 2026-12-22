@@ -5,6 +5,7 @@ import com.cloudops.backend.entity.AnomalyEventEntity;
 import com.cloudops.backend.enums.AnomalyMetric;
 import com.cloudops.backend.enums.InvestigationStatus;
 import com.cloudops.backend.enums.Severity;
+import com.cloudops.backend.remediation.RemediationPlanner;
 import com.cloudops.backend.repository.AnomalyEventRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,12 +32,14 @@ class InvestigationSchedulerTest {
     private AnomalyEventRepository repo;
     private CloudOpsAgentService agentService;
     private InvestigationScheduler scheduler;
+    private RemediationPlanner planner;
 
     @BeforeEach
     void setUp() {
         repo = mock(AnomalyEventRepository.class);
         agentService = mock(CloudOpsAgentService.class);
-        scheduler = new InvestigationScheduler(repo, agentService);
+        planner = mock(RemediationPlanner.class);
+        scheduler = new InvestigationScheduler(repo, agentService, planner);
     }
 
     private AnomalyEventEntity eventWithStatus(InvestigationStatus status) {
@@ -99,7 +102,7 @@ class InvestigationSchedulerTest {
         ToolCallTracker tracker = new ToolCallTracker();
         tracker.recordSuccess();
         when(agentService.investigateEvent(event))
-                .thenReturn(new InvestigationResult("real metrics report", tracker));
+                .thenReturn(new InvestigationResult("real metrics report", tracker, null));
 
         scheduler.investigatePending();
 
@@ -117,7 +120,7 @@ class InvestigationSchedulerTest {
         ToolCallTracker tracker = new ToolCallTracker();
         tracker.recordFailure(new RuntimeException("Your session has expired"));
         when(agentService.investigateEvent(event))
-                .thenReturn(new InvestigationResult("could not retrieve metrics", tracker));
+                .thenReturn(new InvestigationResult("could not retrieve metrics", tracker, null));
 
         scheduler.investigatePending();
 
@@ -139,5 +142,55 @@ class InvestigationSchedulerTest {
 
         assertEquals(InvestigationStatus.FAILED, event.getInvestigationStatus());
         assertNull(event.getInvestigationReport());
+    }
+
+    // ---------- Remediation planning ----------
+
+    @Test
+    void completedInvestigationIsPassedToTheRemediationPlanner() {
+        AnomalyEventEntity event = eventWithStatus(InvestigationStatus.PENDING);
+        when(repo.findByInvestigationStatusOrderByDetectedAtAsc(InvestigationStatus.PENDING))
+                .thenReturn(List.of(event));
+        ToolCallTracker tracker = new ToolCallTracker();
+        tracker.recordSuccess();
+        InvestigationEvidence evidence =
+                new InvestigationEvidence(null, "n/a", null, "n/a", null, "n/a");
+        when(agentService.investigateEvent(event))
+                .thenReturn(new InvestigationResult("report", tracker, evidence));
+
+        scheduler.investigatePending();
+
+        verify(planner).plan(event, evidence);
+    }
+
+    @Test
+    void inconclusiveInvestigationIsNotPlanned() {
+        AnomalyEventEntity event = eventWithStatus(InvestigationStatus.PENDING);
+        when(repo.findByInvestigationStatusOrderByDetectedAtAsc(InvestigationStatus.PENDING))
+                .thenReturn(List.of(event));
+        ToolCallTracker tracker = new ToolCallTracker();
+        tracker.recordFailure(new RuntimeException("expired"));
+        when(agentService.investigateEvent(event))
+                .thenReturn(new InvestigationResult("no data", tracker, null));
+
+        scheduler.investigatePending();
+
+        verify(planner, never()).plan(any(), any());
+    }
+
+    @Test
+    void plannerFailureDoesNotChangeACompletedInvestigation() {
+        AnomalyEventEntity event = eventWithStatus(InvestigationStatus.PENDING);
+        when(repo.findByInvestigationStatusOrderByDetectedAtAsc(InvestigationStatus.PENDING))
+                .thenReturn(List.of(event));
+        ToolCallTracker tracker = new ToolCallTracker();
+        tracker.recordSuccess();
+        when(agentService.investigateEvent(event))
+                .thenReturn(new InvestigationResult("report", tracker, null));
+        when(planner.plan(any(), any())).thenThrow(new RuntimeException("db down"));
+
+        scheduler.investigatePending();
+
+        assertEquals(InvestigationStatus.COMPLETED, event.getInvestigationStatus());
     }
 }

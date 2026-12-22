@@ -136,7 +136,7 @@ public class CloudOpsAgentService {
                 .call()
                 .content();
 
-        return new InvestigationResult(report, tracker);
+        return new InvestigationResult(report, tracker, evidence);
     }
 
     /** The evidence itself, or the reason it is missing. */
