@@ -12,7 +12,7 @@ Unlike a monitoring dashboard or a conversational AI assistant, CloudOps Agent p
 
 The initial integration target is **FitCloud**, an AWS serverless application using Lambda, API Gateway, and DynamoDB. The first monitored function is `SaveWorkout`.
 
-> **Project Status:** Active development. Monitoring, anomaly detection and AI diagnosis (metrics + error logs) run end to end without manual steps: a real failure injected into `SaveWorkout` was collected, flagged and diagnosed down to the failing line of code in about 70 seconds. Remediation, verification, RAG and the dashboard are not started yet.
+> **Project Status:** Active development. Monitoring, anomaly detection, evidence-based AI diagnosis and rollback *planning* run end to end without manual steps. In a live demo, a buggy `SaveWorkout` version was deployed; CloudOps Agent flagged the failure, collected metrics, error logs and deployment history, located the failing line of code, and recorded a dry-run proposal to roll the `live` alias back, 51 seconds after the anomaly was detected and without changing anything in AWS ([details](#end-to-end-demo-bad-deployment-to-rollback-proposal)). Executing rollbacks, recovery verification, RAG and the dashboard are not started yet.
 
 ---
 
@@ -58,13 +58,14 @@ AWS Cloud Infrastructure
         No          Yes
         |            |
    Continue          v
-   Monitoring   AI Agent Investigation   [implemented: metrics + error-log tools]
+   Monitoring   Evidence Collection      [implemented: metrics, error logs,
+                (rule-based, in code)     deployment history]
                      |
               +------+------+
               |             |
               v             v
-        Monitoring      RAG Knowledge    [planned]
-        Tools           Retrieval
+        AI Analysis     RAG Knowledge    [AI analysis: implemented]
+        (LLM, no tools) Retrieval        [RAG: planned]
               |             |
               +------+------+
                      |
@@ -72,12 +73,13 @@ AWS Cloud Infrastructure
              Root Cause Analysis
                      |
                      v
-            Remediation Decision         [planned]
+            Remediation Decision         [implemented: rollback policy,
+            (deterministic policy)        dry-run proposals only]
                      |
-              Safety / Approval
+              Safety / Approval          [planned]
                      |
                      v
-             Authorized Action
+             Authorized Action           [planned]
                      |
                      v
             Recovery Verification        [planned]
@@ -89,7 +91,7 @@ AWS Cloud Infrastructure
              Continue Monitoring
 ```
 
-Monitoring and anomaly detection start the workflow automatically. The AI Agent gathers evidence, produces a diagnosis, and (in later phases) selects permitted remediation tools. Execution remains subject to safety policies and approval requirements.
+Monitoring and anomaly detection start the workflow automatically. Evidence is gathered by code following fixed rules, the language model only writes the diagnosis from that evidence, and whether to propose a remediation is decided by a deterministic policy, not by the model. Execution will remain subject to safety policies and approval requirements.
 
 ## Current Implementation
 
@@ -133,24 +135,77 @@ Investigations start automatically from anomaly events.
   - `INCONCLUSIVE`: the investigation finished but no tool call returned data (for example expired credentials); the reason is stored in `investigation_error`.
   - `FAILED`: the investigation itself could not run.
 - On startup, events left `IN_PROGRESS` by a previous shutdown are returned to `PENDING` (assumes a single application instance per database).
-- The Agent (Spring AI `ChatClient`, Ollama, Qwen3 4B) uses two read-only tools, in order:
-  1. `get_lambda_window_metrics`: real Invocations, Errors and Duration for the anomaly window.
-  2. `get_lambda_error_logs`: if there were errors, the ERROR lines from CloudWatch Logs for that window, reduced to error type, error message and the failing code location.
-- Log content is **redacted** (bearer tokens, JWTs, email addresses) before it reaches the model, the report or the database.
 
-Verified behaviour (real `SaveWorkout` failure caused by an invalid request body):
+**Evidence is collected by code, not by the model.** An earlier version let the model decide which tools to call. During testing, Qwen3 4B skipped the deployment-history tool and then invented a deployment-related cause. Automatic investigations now work in two steps:
 
-- The backfilled window (2 invocations, 2 errors) was flagged by the cold-start rule, investigated automatically, and the report identified `SyntaxError` at `index.mjs:10:28` (`JSON.parse` of the request body) and recommended input validation.
-- Without valid AWS credentials, investigations end `INCONCLUSIVE` instead of reporting a diagnosis without evidence.
+1. `EvidenceCollector` (plain Java, fixed rules) calls three read-only tools directly:
+  - `get_lambda_window_metrics`: Invocations, Errors and Duration for the anomaly window. Always collected.
+  - `get_lambda_error_logs`: ERROR lines from CloudWatch Logs for that window, reduced to error type, error message and failing code location. Collected when the window had errors (or metrics were unavailable).
+  - `get_lambda_deployment_info`: which version the `live` alias points to, the previous version, and the most recent published versions with upload times. Collected under the same condition.
+2. A separate model client **without tools** (Spring AI `ChatClient`, Ollama, Qwen3 4B) receives the evidence and writes the report. Its system prompt requires it to use only the evidence, separate evidence from hypotheses, distinguish bad input from code defects, never claim that anything was fixed, and never invent statistics or tools.
+
+Every tool call is counted. An investigation is `COMPLETED` only if at least one call returned real data; otherwise it ends `INCONCLUSIVE` (for example with expired AWS credentials) instead of producing a diagnosis without evidence.
+
+Log content is **redacted** (bearer tokens, JWTs, email addresses) before it reaches the model, the report or the database.
+
+Verified behaviour:
+
+- Invalid request body: the backfilled window (2 invocations, 2 errors) was flagged by the cold-start rule and the report identified `SyntaxError` at `index.mjs:10:28` (`JSON.parse` of the request body).
+- Bad deployment: see the [end-to-end demo](#end-to-end-demo-bad-deployment-to-rollback-proposal).
 
 Known limitations:
 
 - Reports are free-form text, not yet structured.
-- The Agent cannot see function code, configuration, deployment history, API Gateway or DynamoDB; root causes outside metrics and error logs are reported as insufficient evidence.
+- The model can still make arithmetic mistakes or over-interpret version descriptions (see the demo). Decisions are therefore never taken from the report text.
+- The Agent cannot see function code, configuration, API Gateway or DynamoDB.
 
-`POST /api/agent/investigate` remains as a development and debugging interface. It is not the trigger for investigations.
+`POST /api/agent/investigate` remains as a development and debugging interface, where the model calls the tools itself. It is not the trigger for automatic investigations.
 
-### 5. Frontend Foundation
+### 5. Rollback Planning (dry run)
+
+After an investigation is `COMPLETED`, `RemediationPlanner` decides whether to propose rolling the function's `live` alias back to the previous version. The decision is made by `RollbackPolicy`, a deterministic class with seven checks applied in order:
+
+1. The function is on the remediation allowlist (`cloudops.remediation.functions`).
+2. The anomaly window had errors.
+3. Deployment evidence exists and the function has a `live` alias.
+4. A previous published version exists.
+5. The current version was uploaded no later than the end of the anomaly window (the deployment came before the failure).
+6. The current version was uploaded within `cloudops.remediation.max-deployment-age-hours` (default 24) of the window, so old deployments are not blamed.
+7. No proposal was recorded for the same function within `cloudops.remediation.cooldown-minutes` (default 30).
+
+If all checks pass, a row with status `DRY_RUN` is stored in `remediation_actions` and a `DRY RUN: would roll back ...` warning is logged. Otherwise the reason for skipping is logged. A database constraint allows at most one proposal per anomaly event.
+
+Only `COMPLETED` investigations are planned. Planning errors are logged and never change the investigation result. **Nothing in AWS is modified**: the monitoring identity is read-only, and no execution code exists yet.
+
+### End-to-end demo: bad deployment to rollback proposal
+
+Run against the real FitCloud `SaveWorkout` function (24 December 2026):
+
+1. A version with a deliberate bug (`requestData.exercise.length`, a typo for `exercises`) was published as version 3 and the `live` alias was moved to it.
+2. Saving workouts from the FitCloud web app failed: 2 invocations, 2 errors in the 07:00–07:05 UTC window, `TypeError: Cannot read properties of undefined (reading 'length')` at `index.mjs:33:46`.
+3. CloudOps Agent, without any manual step:
+  - flagged the window as an anomaly (cold-start rule);
+  - collected metrics, error logs and deployment history (3 tool calls succeeded, 0 failed);
+  - produced a report naming version 3, the error and the failing line;
+  - passed all seven policy checks and recorded `ROLLBACK_ALIAS live 3 → 2, DRY_RUN`.
+
+   Anomaly detected to proposal recorded: **51 seconds**.
+4. The alias was then moved back by hand in the AWS console and saving worked again.
+
+Lessons from the demo:
+
+- The report said version 3 was uploaded "5 minutes" before the window; the real gap was 15 seconds. It also treated version 2's description text as evidence that version 2 was faulty. Neither affected the proposal, which comes from the policy, but timing facts should be computed in code and given to the model.
+- Version 2 had been published by mistake with the same code as version 1, so "previous version" was a healthy version. A future policy should prefer the last version known to have been healthy.
+- After a long downtime, backfilling 31 hours of windows took around 40 minutes at the default interval, which delays detection.
+
+### 6. Database Migrations
+
+Flyway migrations in `src/main/resources/db/migration`:
+
+- `V1__baseline.sql`: the original tables (`alerts`, `incidents`, `system_metrics`, `lambda_metric_samples`, `anomaly_events`).
+- `V2__create_remediation_actions.sql`: rollback proposals, linked to `anomaly_events`, unique per event, indexed by function and time for the cooldown check.
+
+### 7. Frontend Foundation
 
 React, TypeScript, Vite, and Recharts. The frontend is a development foundation; the operations dashboard is planned.
 
@@ -160,24 +215,28 @@ React, TypeScript, Vite, and Recharts. The frontend is a development foundation;
 |---|---|
 | 1. Automated Monitoring | Implemented |
 | 2. Anomaly Detection | Z-score + cold-start rule implemented; ML planned |
-| 3. Autonomous AI Agent Investigation | Implemented with metrics and error-log tools; structured results planned |
+| 3. Autonomous AI Agent Investigation | Implemented (code-collected evidence: metrics, error logs, deployment history); structured results planned |
 | 4. Retrieval-Augmented Generation (RAG) | Planned (pgvector under consideration) |
-| 5. Safe Automated Remediation | Planned (dry run first) |
+| 5. Safe Automated Remediation | Rollback policy and dry-run proposals implemented; approval and execution planned |
 | 6. Post-Remediation Verification | Planned |
 | 7. Operations Dashboard | Frontend foundation only |
 
-### Module 5: Safe Automated Remediation (planned)
+### Module 5: Safe Automated Remediation
 
-Remediation controls will include:
+Implemented:
 
-- Tool allowlists with predefined, reversible actions.
-- Least-privilege AWS permissions, separate from the read-only monitoring identity.
-- Policy-based action restrictions.
-- Human approval for higher-risk operations.
-- Dry-run mode before any real execution.
-- Execution timeouts and safeguards.
-- Audit logging.
-- Prevention of repeated or conflicting actions.
+- Allowlist of functions that may be remediated.
+- A single predefined, reversible action: move the `live` alias to the previous published version.
+- Deterministic policy checks (deployment timing, deployment age, previous version available).
+- Dry-run mode: proposals are recorded, nothing is executed.
+- Prevention of repeated actions (one proposal per event, cooldown per function).
+- Audit record of each proposal in `remediation_actions`.
+
+Planned:
+
+- Human approval endpoint for proposals.
+- A separate, least-privilege AWS identity allowed only to update the `live` alias of allowlisted functions; the monitoring identity stays read-only.
+- Execution with timeouts and safeguards, and statuses beyond `DRY_RUN`.
 
 ### Module 6: Post-Remediation Verification (planned)
 
@@ -192,16 +251,16 @@ After a remediation action, CloudOps Agent will re-query the relevant metrics, c
 | Schema migrations | Flyway | Implemented |
 | Frontend | React, TypeScript, Vite | Foundation implemented |
 | Visualization | Recharts | Dependency added |
-| Cloud Monitoring | AWS CloudWatch metrics and Logs, AWS SDK for Java | Implemented |
+| Cloud Monitoring | AWS CloudWatch metrics and Logs, Lambda API (read-only), AWS SDK for Java v2 | Implemented |
 | Automated Monitoring | Spring Boot Scheduling | Implemented |
 | Anomaly Detection | Z-score (statistical) + cold-start rule | Implemented |
 | Anomaly Detection | Machine learning | Planned |
 | AI Framework | Spring AI | Integrated |
 | LLM Runtime | Ollama | Integrated |
 | Language Model | Qwen3 4B | Integrated |
-| Agent Tool Calling | CloudWatch metrics and error-log tools | Verified end to end |
+| Evidence Tools | Metrics, error-log and deployment-history tools, called by code | Verified end to end |
 | Knowledge Retrieval | RAG, embeddings, vector database | Planned |
-| Remediation | Allowlisted Agent tools | Planned |
+| Remediation | Deterministic rollback policy, dry-run proposals | Implemented (no execution yet) |
 | Recovery Verification | Automated metric re-evaluation | Planned |
 
 ## Repository Structure
@@ -222,7 +281,20 @@ cloudops-agent/
 - Maven Wrapper.
 - Node.js LTS.
 - Ollama with Qwen3 4B.
-- An AWS IAM user for monitoring with read-only access: CloudWatch metrics, and `logs:FilterLogEvents` / `logs:DescribeLogGroups` on the Lambda log groups. Do not use the root user.
+- An AWS IAM user for monitoring with read-only access. Do not use the root user. It needs:
+  - CloudWatch metrics read access;
+  - `logs:FilterLogEvents` and `logs:DescribeLogGroups` on the Lambda log groups;
+  - `lambda:GetAlias`, `lambda:ListAliases` and `lambda:ListVersionsByFunction` on each monitored function (`arn:...:function:<name>` and `arn:...:function:<name>:*`).
+
+### AWS-side Setup for Monitored Functions
+
+Rollback planning assumes each monitored function is deployed through versions and an alias:
+
+1. Every deployment uploads the code, **publishes a new version**, and then moves the `live` alias to it (`cloudops.deployment.alias`, default `live`).
+2. API Gateway invokes the alias (`<function>:live`), not `$LATEST`. API Gateway also needs permission to invoke the alias.
+3. Published versions are immutable, so the previous version is always available to roll back to.
+
+Without an alias, deployment evidence reports `NO_ALIAS` and no rollback is proposed.
 
 ### Database
 
@@ -291,8 +363,15 @@ Logs are written to the terminal and to `backend/app.log` (log files are ignored
 Useful checks:
 
 ```powershell
-Select-String -Path app.log -Pattern "ANOMALY|Investigation started|AGENT TOOL|Investigation completed|Investigation inconclusive|Investigation failed"
+Select-String -Path app.log -Encoding UTF8 -Pattern "anomaly event saved|Investigation started|Investigation completed|Investigation inconclusive|Investigation failed|DRY RUN|Remediation"
 docker exec -it cloudops-postgres psql -P pager=off -x -U cloudops -d cloudops_db -c "SELECT severity, reason, investigation_status, investigation_report FROM anomaly_events ORDER BY detected_at DESC LIMIT 1;"
+docker exec cloudops-postgres psql -U cloudops -d cloudops_db -c "SELECT function_name, action_type, alias_name, from_version, to_version, status, created_at FROM remediation_actions ORDER BY created_at DESC;"
+```
+
+After a long downtime, catching up on missed windows can take a while. For a demo, the interval can be shortened for one terminal session only:
+
+```powershell
+$env:CLOUDOPS_MONITORING_INTERVAL_MS = "5000"
 ```
 
 ### Backend Tests
@@ -320,7 +399,7 @@ Schema changes are made only through new Flyway migrations (`V2__...sql`, `V3__.
 
 Existing `incidents`, `alerts`, and `system_metrics` tables should not be dropped without an explicit data-retention decision.
 
-The automated pipeline currently records anomalies in `anomaly_events`; `incidents` is not yet linked to it. How anomaly events map to incidents will be decided before the remediation and audit phases.
+The automated pipeline currently records anomalies in `anomaly_events` and rollback proposals in `remediation_actions`; `incidents` is not yet linked to either. How anomaly events map to incidents will be decided before the remediation and audit phases.
 
 ## Development Roadmap
 
@@ -355,17 +434,27 @@ The automated pipeline currently records anomalies in `anomaly_events`; `inciden
 - [x] Distinguish inconclusive investigations (tools returned no data) from completed ones.
 - [x] Integrate CloudWatch Logs (error lines, redacted).
 - [x] Correlate metrics and error logs in one investigation.
-- [ ] Read-only tools for function configuration and deployment history.
+- [x] Read-only deployment-history tool (Lambda versions and alias).
+- [x] Collect evidence in code; the model only analyses it.
+- [ ] Compute timing facts in code before they reach the model.
+- [ ] Read-only tool for function configuration.
 - [ ] Implement RAG using embeddings and a vector database.
 - [ ] Generate structured root-cause investigation results.
 
 ### Phase 4 — Safe Remediation
 
-- [ ] Implement predefined remediation tools.
-- [ ] Add policy-based authorization and approval controls.
-- [ ] Test simulated (dry-run) remediation.
-- [ ] Enable approved actions in controlled environments.
-- [ ] Record remediation decisions and execution results.
+- [x] Deploy the monitored function through versions and a `live` alias.
+- [x] Deterministic rollback policy (allowlist, deployment timing and age, cooldown).
+- [x] Record dry-run rollback proposals (`remediation_actions`).
+- [x] Demonstrate bad deployment → detection → diagnosis → dry-run proposal on the real function.
+- [ ] Approval endpoint for proposals.
+- [ ] Separate least-privilege identity for executing rollbacks.
+- [ ] Execute approved rollbacks and record the results.
+
+### Operational Improvements
+
+- [ ] Make the number of backfilled windows per cycle configurable, so the monitor catches up faster after downtime.
+- [ ] Prefer the last version known to be healthy as the rollback target.
 
 ### Phase 5 — Verification and Dashboard
 
@@ -378,8 +467,8 @@ The automated pipeline currently records anomalies in `anomaly_events`; `inciden
 
 **Active Development — Autonomous Cloud Operations System**
 
-CloudOps Agent monitors FitCloud on a schedule, detects error-rate anomalies (statistically, or by a cold-start rule while history is short), and automatically investigates them with an AI Agent that reads real CloudWatch metrics and redacted error logs, then stores its report.
+CloudOps Agent monitors FitCloud on a schedule, detects error-rate anomalies (statistically, or by a cold-start rule while history is short), collects metrics, redacted error logs and deployment history, has a local model write a diagnosis from that evidence, and records a dry-run rollback proposal when a deterministic policy finds that a recent deployment matches the failure.
 
-The next priorities are designing safe remediation (starting with dry runs), read-only tools for function configuration and deployment history, and RAG, followed by recovery verification and the dashboard.
+The next priorities are approving and executing rollbacks with a separate least-privilege identity, then verifying recovery after a rollback, followed by RAG and the dashboard.
 
 **The project's defining objective is not to answer monitoring questions, but to automatically detect operational failures, investigate their causes, safely respond, and verify recovery.**
