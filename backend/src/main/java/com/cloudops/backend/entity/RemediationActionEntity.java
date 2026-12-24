@@ -48,6 +48,15 @@ public class RemediationActionEntity {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    @Column(name = "decided_at")
+    private Instant decidedAt;
+
+    @Column(name = "decided_by", length = 64)
+    private String decidedBy;
+
+    @Column(name = "decision_note", columnDefinition = "TEXT")
+    private String decisionNote;
+
     /** Required by JPA. */
     protected RemediationActionEntity() {
     }
@@ -84,4 +93,31 @@ public class RemediationActionEntity {
     public RemediationStatus getStatus() { return status; }
     public String getReason() { return reason; }
     public Instant getCreatedAt() { return createdAt; }
+    public Instant getDecidedAt() { return decidedAt; }
+    public String getDecidedBy() { return decidedBy; }
+    public String getDecisionNote() { return decisionNote; }
+
+    /** A person approves the proposal. Only a DRY_RUN proposal can be approved. */
+    public void approve(String decidedBy, String note) {
+        decide(RemediationStatus.APPROVED, decidedBy, note);
+    }
+
+    /** A person rejects the proposal. Only a DRY_RUN proposal can be rejected. */
+    public void reject(String decidedBy, String note) {
+        decide(RemediationStatus.REJECTED, decidedBy, note);
+    }
+
+    private void decide(RemediationStatus newStatus, String decidedBy, String note) {
+        if (status != RemediationStatus.DRY_RUN) {
+            throw new IllegalStateException(
+                    "Remediation " + id + " is already " + status + " and cannot be changed to " + newStatus);
+        }
+        if (decidedBy == null || decidedBy.isBlank()) {
+            throw new IllegalArgumentException("decidedBy is required");
+        }
+        this.status = newStatus;
+        this.decidedBy = decidedBy.trim();
+        this.decisionNote = note;
+        this.decidedAt = Instant.now();
+    }
 }
