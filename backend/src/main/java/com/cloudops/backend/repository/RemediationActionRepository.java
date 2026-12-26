@@ -5,6 +5,8 @@ import org.springframework.data.jpa.repository.JpaRepository;
 
 import java.time.Instant;
 import java.util.UUID;
+import com.cloudops.backend.enums.RemediationStatus;
+import java.util.List;
 
 public interface RemediationActionRepository extends JpaRepository<RemediationActionEntity, UUID> {
 
@@ -13,4 +15,10 @@ public interface RemediationActionRepository extends JpaRepository<RemediationAc
 
     /** One proposal per anomaly event. */
     boolean existsByAnomalyEventId(UUID anomalyEventId);
+
+    /** All proposals, newest first. */
+    List<RemediationActionEntity> findAllByOrderByCreatedAtDesc();
+
+    /** Proposals with one status, newest first. */
+    List<RemediationActionEntity> findByStatusOrderByCreatedAtDesc(RemediationStatus status);
 }
